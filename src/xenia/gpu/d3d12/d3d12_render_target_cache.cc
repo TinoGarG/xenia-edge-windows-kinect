@@ -1230,7 +1230,8 @@ bool D3D12RenderTargetCache::Resolve(const Memory& memory,
   if (!draw_util::GetResolveInfo(
           register_file(), memory, trace_writer_, draw_resolution_scale_x(),
           draw_resolution_scale_y(), fixed_16_truncated_to_minus_1_to_1,
-          fixed_16_truncated_to_minus_1_to_1, resolve_info)) {
+          fixed_16_truncated_to_minus_1_to_1, resolve_info,
+          command_processor_.active_vertex_shader())) {
     return false;
   }
 
@@ -1256,10 +1257,11 @@ bool D3D12RenderTargetCache::Resolve(const Memory& memory,
                                             dump_rows, dump_pitch);
     if (copy_native) {
       // Redo the resolve info at 1x1 for the unscaled copy shader.
-      if (!draw_util::GetResolveInfo(register_file(), memory, trace_writer_, 1,
-                                     1, fixed_16_truncated_to_minus_1_to_1,
-                                     fixed_16_truncated_to_minus_1_to_1,
-                                     resolve_info)) {
+      if (!draw_util::GetResolveInfo(
+              register_file(), memory, trace_writer_, 1, 1,
+              fixed_16_truncated_to_minus_1_to_1,
+              fixed_16_truncated_to_minus_1_to_1, resolve_info,
+              command_processor_.active_vertex_shader())) {
         return false;
       }
     }

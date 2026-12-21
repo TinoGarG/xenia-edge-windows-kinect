@@ -3271,6 +3271,13 @@ bool D3D12CommandProcessor::IssueCopy() {
     PushDebugMarker("IssueCopy (Resolve)");
   }
 
+  // For finding the rectangles of resolves not issued the way Direct3D 9 does.
+  // The draw path analyzes the vertex shader only after a copy-mode draw has
+  // already been handed to IssueCopy, so it has to be done here too.
+  if (Shader* vertex_shader = active_vertex_shader()) {
+    pipeline_cache_->AnalyzeShaderUcode(*vertex_shader);
+  }
+
   bool result;
   if (!IsReadbackResolveEnabled()) {
     uint32_t written_address, written_length;

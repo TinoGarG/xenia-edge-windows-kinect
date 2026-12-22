@@ -11,9 +11,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <utility>
 
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/nui/onnx_model.h"
+
+DEFINE_bool(kinect_webcam_keep_sides, true,
+            "Keep the pose's left and right from turning the other way round "
+            "from one webcam picture to the next, as it can when someone "
+            "stands sideways to the webcam.",
+            "Kernel");
 
 namespace xe {
 namespace kernel {
@@ -38,6 +47,11 @@ constexpr int kSearchEveryFrames = 6;
 constexpr float kTakenRadius = 0.18f;
 // Two slots following the same person: their squares' centers this close.
 constexpr float kSameBody = 0.15f;
+// The sides are turned round when that follows the last frame's pose this
+// much better (the distances' ratio), and the pose moved at least this far on
+// average (meters) otherwise.
+constexpr float kSidesBetter = 0.6f;
+constexpr float kSidesMinMove = 0.10f;
 
 float Sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
@@ -354,6 +368,58 @@ bool PoseEstimator::Landmarks(const Frame& frame, const Roi& roi,
   return true;
 }
 
+void PoseEstimator::KeepSides(Slot& slot, PoseLandmarks& pose, bool fresh) {
+  // The pairs that make up a left and right.
+  static constexpr int kPairs[][2] = {{1, 4},   {2, 5},   {3, 6},   {7, 8},
+                                      {9, 10},  {11, 12}, {13, 14}, {15, 16},
+                                      {17, 18}, {19, 20}, {21, 22}, {23, 24},
+                                      {25, 26}, {27, 28}, {29, 30}, {31, 32}};
+  // The ones that are judged by: the limbs, which move the most.
+  static constexpr int kJudged[][2] = {{11, 12}, {13, 14}, {15, 16},
+                                       {23, 24}, {25, 26}, {27, 28}};
+  if (cvars::kinect_webcam_keep_sides && !fresh && slot.have_previous) {
+    auto distance = [&](int now, int before) {
+      float sum = 0.0f;
+      for (int k = 0; k < 3; ++k) {
+        const float d = pose.world[now][k] - slot.previous_world[before][k];
+        sum += d * d;
+      }
+      return std::sqrt(sum);
+    };
+    float keep = 0.0f;
+    float swap = 0.0f;
+    float weight = 0.0f;
+    for (const auto& pair : kJudged) {
+      const int a = pair[0];
+      const int b = pair[1];
+      // A joint not seen says little of which side it is.
+      const float w = std::min(pose.visibility[a], pose.visibility[b]);
+      keep += w * (distance(a, a) + distance(b, b));
+      swap += w * (distance(a, b) + distance(b, a));
+      weight += w * 2.0f;
+    }
+    if (weight > 0.5f) {
+      keep /= weight;
+      swap /= weight;
+      if (keep > kSidesMinMove && swap < kSidesBetter * keep) {
+        for (const auto& pair : kPairs) {
+          const int a = pair[0];
+          const int b = pair[1];
+          std::swap(pose.image[a][0], pose.image[b][0]);
+          std::swap(pose.image[a][1], pose.image[b][1]);
+          for (int k = 0; k < 3; ++k) {
+            std::swap(pose.world[a][k], pose.world[b][k]);
+          }
+          std::swap(pose.visibility[a], pose.visibility[b]);
+          std::swap(pose.presence[a], pose.presence[b]);
+        }
+      }
+    }
+  }
+  std::memcpy(slot.previous_world, pose.world, sizeof(slot.previous_world));
+  slot.have_previous = true;
+}
+
 void PoseEstimator::Process(const uint8_t* rgb, int width, int height,
                             size_t stride, int people,
                             PoseLandmarks (&poses)[kMaxPeople],
@@ -377,8 +443,10 @@ void PoseEstimator::Process(const uint8_t* rgb, int width, int height,
     if (Landmarks(frame, slot.roi, poses[i], next, slot.mask)) {
       slot.roi = next;
       found[i] = true;
+      KeepSides(slot, poses[i], false);
     } else {
       slot.tracking = false;
+      slot.have_previous = false;
     }
   }
   // Two slots that came to follow the same person: the later lets go.
@@ -422,6 +490,7 @@ void PoseEstimator::Process(const uint8_t* rgb, int width, int height,
     slots_[i].roi = next;
     slots_[i].tracking = true;
     found[i] = true;
+    KeepSides(slots_[i], poses[i], true);
   }
   if (searched_again) {
     frames_since_search_ = 0;

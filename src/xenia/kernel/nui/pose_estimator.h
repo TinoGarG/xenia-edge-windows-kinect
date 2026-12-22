@@ -129,11 +129,19 @@ class PoseEstimator {
     bool tracking = false;
     Roi roi = {};
     PoseMask mask;
+    // The last frame's pose in meters, to tell if the pose has left and right
+    // the wrong way round this frame.
+    float previous_world[PoseLandmarks::kCount][3] = {};
+    bool have_previous = false;
   };
 
   PoseEstimator() = default;
   bool Detect(const Frame& frame, Roi& roi, const Taken* taken,
               int taken_count);
+  // Turns the pose's left and right the other way round if that follows the
+  // last frame's much better, as when facing sideways and the model can't
+  // tell the shoulders apart. `fresh` is for someone just found.
+  static void KeepSides(Slot& slot, PoseLandmarks& pose, bool fresh);
   bool Landmarks(const Frame& frame, const Roi& roi, PoseLandmarks& pose,
                  Roi& next, PoseMask& mask);
 

@@ -84,6 +84,11 @@ DEFINE_double(kinect_webcam_depth_gain, 1.5,
               "rein pulled back or an arm swung forward moves less than the "
               "player's. 1 takes the pose as found.",
               "Kernel");
+DEFINE_int32(kinect_webcam_players, 2,
+             "How many people the webcam follows at once: 1 or 2. Following a "
+             "second takes more of the processor's time, so the webcam's "
+             "picture is handled less often; 1 follows only the best seen.",
+             "Kernel");
 DEFINE_bool(kinect_webcam_outline, true,
             "Give the body Kinect titles see the webcam player's outline, as "
             "the webcam's picture shows it, rather than only the simple shapes "
@@ -698,6 +703,66 @@ class KinectCameraWebcam : public KinectCamera {
     }
   };
 
+  // What is kept of one person from picture to picture. The members below
+  // are the first person's; the second's is kept in second_ and swapped in
+  // while they are handled.
+  struct PersonState {
+    std::vector<OneEuroFilter> landmark_filters =
+        std::vector<OneEuroFilter>(L::kCount * 3, OneEuroFilter(1.5f, 5.0f));
+    std::vector<OneEuroFilter> position_filters =
+        std::vector<OneEuroFilter>(3, OneEuroFilter(0.4f, 4.0f));
+    std::array<LegBone, 6> leg_bones;
+    OneEuroFilter outline_scale_filter = OneEuroFilter(1.0f, 0.5f);
+    std::vector<OneEuroFilter> image_filters =
+        std::vector<OneEuroFilter>(L::kCount * 2, OneEuroFilter(1.5f, 0.025f));
+    float mediapipe_scale = 0.0f;
+    bool scale_whole_body = false;
+    std::deque<std::pair<double, float>> scale_samples;
+    size_t scale_sample_count = 0;
+    double scale_outliers_since = -1.0;
+    double scale_time = 0.0;
+    RgbFrame background;
+    std::vector<uint8_t> player;
+    bool have_rest = false;
+    bool settled = false;
+    double settle_start = 0.0;
+    std::deque<std::pair<double, float>> settle;
+    std::deque<float> leans;
+    size_t lean_count = 0;
+    float lean = 0.0f;
+    float lean_target = 0.0f;
+    double lean_time = 0.0;
+    float rest[3] = {};
+    double last_seen = 0.0;
+  };
+
+  void SwapPerson(PersonState& s) {
+    std::swap(landmark_filters_, s.landmark_filters);
+    std::swap(position_filters_, s.position_filters);
+    std::swap(leg_bones_, s.leg_bones);
+    std::swap(outline_scale_filter_, s.outline_scale_filter);
+    std::swap(image_filters_, s.image_filters);
+    std::swap(mediapipe_scale_, s.mediapipe_scale);
+    std::swap(scale_whole_body_, s.scale_whole_body);
+    std::swap(scale_samples_, s.scale_samples);
+    std::swap(scale_sample_count_, s.scale_sample_count);
+    std::swap(scale_outliers_since_, s.scale_outliers_since);
+    std::swap(scale_time_, s.scale_time);
+    std::swap(background_, s.background);
+    std::swap(player_, s.player);
+    std::swap(have_rest_, s.have_rest);
+    std::swap(settled_, s.settled);
+    std::swap(settle_start_, s.settle_start);
+    std::swap(settle_, s.settle);
+    std::swap(leans_, s.leans);
+    std::swap(lean_count_, s.lean_count);
+    std::swap(lean_, s.lean);
+    std::swap(lean_target_, s.lean_target);
+    std::swap(lean_time_, s.lean_time);
+    std::swap(rest_, s.rest);
+    std::swap(last_seen_, s.last_seen);
+  }
+
   void ThreadMain() {
     using clock = std::chrono::steady_clock;
     const auto start = clock::now();
@@ -731,11 +796,16 @@ class KinectCameraWebcam : public KinectCamera {
       // The view as titles have tilted the (simulated) sensor: they find the
       // floor and frame their players by tilting it.
       renderer_.SetCamera(kCameraHeight, KinectMotor::SimulatedTiltDegrees());
-      PoseLandmarks pose;
-      const bool seen =
-          pose_estimator_->Process(frame.pixels.data(), frame.width,
-                                   frame.height, size_t(frame.width) * 3, pose);
+      PoseLandmarks poses[PoseEstimator::kMaxPeople];
+      bool seen_person[PoseEstimator::kMaxPeople];
+      pose_estimator_->Process(frame.pixels.data(), frame.width, frame.height,
+                               size_t(frame.width) * 3,
+                               std::clamp(int(cvars::kinect_webcam_players), 1,
+                                          PoseEstimator::kMaxPeople),
+                               poses, seen_person);
       pose_seconds += std::chrono::duration<double>(clock::now() - now).count();
+      PoseLandmarks& pose = poses[0];
+      const bool seen = seen_person[0];
       Body body;
       Placement placement;
       const bool placed = seen && PlaceBody(pose, frame.width, frame.height,
@@ -750,7 +820,7 @@ class KinectCameraWebcam : public KinectCamera {
         LogKinectTiming("hand_right", body[BodyJoint::kHandRight].y);
       }
       BodyRenderer::Outline outline;
-      const PoseMask& mask = pose_estimator_->mask();
+      const PoseMask& mask = pose_estimator_->mask(0);
       const bool outlined = placed && cvars::kinect_webcam_outline &&
                             mask.valid() &&
                             MakeOutline(pose, body, placement, time, outline);
@@ -759,7 +829,27 @@ class KinectCameraWebcam : public KinectCamera {
       } else {
         outline_scale_filter_.Reset();
       }
-      renderer_.Render(&body, placed ? 1 : 0,
+      // The second person, with their own filters and rest.
+      Body second_body;
+      Placement second_placement;
+      bool second_placed = false;
+      SwapPerson(second_);
+      if (seen_person[1]) {
+        second_placed = PlaceBody(poses[1], frame.width, frame.height, time,
+                                  second_body, second_placement);
+      } else {
+        ResetTracking();
+      }
+      SwapPerson(second_);
+      Body bodies[PoseEstimator::kMaxPeople];
+      size_t body_count = 0;
+      if (placed) {
+        bodies[body_count++] = body;
+      }
+      if (second_placed) {
+        bodies[body_count++] = second_body;
+      }
+      renderer_.Render(bodies, body_count,
                        float(cvars::kinect_webcam_player_height), raw.data(),
                        outlined ? &outline : nullptr);
       if (cvars::kinect_mirror) {
@@ -868,6 +958,7 @@ class KinectCameraWebcam : public KinectCamera {
       source_ = std::move(source);
     }
     ResetTracking();
+    second_ = PersonState();
     have_rest_ = false;
     // Someone else may be in front of it.
     mediapipe_scale_ = 0.0f;
@@ -1646,6 +1737,8 @@ class KinectCameraWebcam : public KinectCamera {
   double lean_time_ = 0.0;
   float rest_[3] = {};
   double last_seen_ = 0.0;
+  // The second person's state, while it isn't swapped in.
+  PersonState second_;
   // For the Kinect view.
   double view_time_ = 0.0;
   float view_fps_ = 0.0f;

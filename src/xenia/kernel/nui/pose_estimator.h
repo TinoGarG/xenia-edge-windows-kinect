@@ -82,12 +82,12 @@ class PoseMask {
   std::vector<uint8_t> values_;
 };
 
-// Finds one person's pose in each frame of a video, with MediaPipe's pose
-// models converted to ONNX (tools/kinect/convert_pose_models.py), following
-// its pose detection and landmark graphs: a detector finds the person and a
-// rotated square around them, the landmark model reads that square, and the
-// landmarks give the next frame's square, so the detector runs only when the
-// person is lost.
+// Finds up to kMaxPeople people's poses in each frame of a video, with
+// MediaPipe's pose models converted to ONNX
+// (tools/kinect/convert_pose_models.py), following its pose detection and
+// landmark graphs: a detector finds the person and a rotated square around
+// them, the landmark model reads that square, and the landmarks give the next
+// frame's square, so the detector runs only when the person is lost.
 class PoseEstimator {
  public:
   // Null, having logged why, if the models or ONNX Runtime can't be loaded.
@@ -96,11 +96,16 @@ class PoseEstimator {
       const std::filesystem::path& onnx_runtime_path, int threads);
   ~PoseEstimator();
 
-  // An RGB frame, 3 bytes a pixel. False if no one is found.
-  bool Process(const uint8_t* rgb, int width, int height, size_t stride,
-               PoseLandmarks& pose);
-  // The person's mask in the last frame Process found them in.
-  const PoseMask& mask() const { return mask_; }
+  static constexpr int kMaxPeople = 2;
+
+  // An RGB frame, 3 bytes a pixel. Each person keeps their own slot from one
+  // frame to the next: found[i] says whether poses[i] is slot i's person in
+  // this frame. Only the first `people` slots are used.
+  void Process(const uint8_t* rgb, int width, int height, size_t stride,
+               int people, PoseLandmarks (&poses)[kMaxPeople],
+               bool (&found)[kMaxPeople]);
+  // A person's mask in the last frame Process found them in.
+  const PoseMask& mask(int person = 0) const { return slots_[person].mask; }
 
  private:
   struct Roi {
@@ -115,19 +120,30 @@ class PoseEstimator {
     size_t stride;
   };
 
+  // A person already followed, which Detect passes over: a circle in the
+  // frame's pixels around their hips.
+  struct Taken {
+    float x, y, radius;
+  };
+  struct Slot {
+    bool tracking = false;
+    Roi roi = {};
+    PoseMask mask;
+  };
+
   PoseEstimator() = default;
-  bool Detect(const Frame& frame, Roi& roi);
+  bool Detect(const Frame& frame, Roi& roi, const Taken* taken,
+              int taken_count);
   bool Landmarks(const Frame& frame, const Roi& roi, PoseLandmarks& pose,
-                 Roi& next);
+                 Roi& next, PoseMask& mask);
 
   std::unique_ptr<OnnxModel> detector_;
   std::unique_ptr<OnnxModel> landmarker_;
   std::vector<float> anchors_;  // x, y pairs, 0 to 1.
   std::vector<float> input_;
   std::vector<std::vector<float>> outputs_;
-  bool tracking_ = false;
-  Roi roi_ = {};
-  PoseMask mask_;
+  Slot slots_[kMaxPeople];
+  int frames_since_search_ = 0;
 };
 
 }  // namespace nui

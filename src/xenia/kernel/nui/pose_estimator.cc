@@ -30,6 +30,14 @@ constexpr int kModelLandmarks = 39;
 constexpr float kMinDetectionScore = 0.5f;
 constexpr float kMinPresence = 0.5f;
 constexpr float kNmsOverlap = 0.3f;
+// Looking for another person is the detector's work again, so it's done every
+// so many frames while only one is followed.
+constexpr int kSearchEveryFrames = 6;
+// A person in a detection is the one followed if their hips are within this
+// fraction of the square's size from the followed one's.
+constexpr float kTakenRadius = 0.18f;
+// Two slots following the same person: their squares' centers this close.
+constexpr float kSameBody = 0.15f;
 
 float Sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
@@ -164,7 +172,8 @@ std::unique_ptr<PoseEstimator> PoseEstimator::Create(
   return estimator;
 }
 
-bool PoseEstimator::Detect(const Frame& frame, Roi& roi) {
+bool PoseEstimator::Detect(const Frame& frame, Roi& roi, const Taken* taken,
+                           int taken_count) {
   // The frame letterboxed into the detector's square, values -1 to 1.
   const float scale =
       float(kDetectorSize) / std::max(frame.width, frame.height);
@@ -211,6 +220,23 @@ bool PoseEstimator::Detect(const Frame& frame, Roi& roi) {
     const float cy = b[1] / kDetectorSize + ay;
     const float w = b[2] / kDetectorSize;
     const float h = b[3] / kDetectorSize;
+    // Not someone already followed.
+    bool is_taken = false;
+    if (taken_count) {
+      const float hip_x =
+          ((b[4] / kDetectorSize + ax) * kDetectorSize - pad_x) / scale;
+      const float hip_y =
+          ((b[5] / kDetectorSize + ay) * kDetectorSize - pad_y) / scale;
+      for (int t = 0; t < taken_count; ++t) {
+        if (std::hypot(hip_x - taken[t].x, hip_y - taken[t].y) <
+            taken[t].radius) {
+          is_taken = true;
+        }
+      }
+    }
+    if (is_taken) {
+      continue;
+    }
     Candidate c = {score,
                    cx - w / 2,
                    cy - h / 2,
@@ -259,7 +285,7 @@ bool PoseEstimator::Detect(const Frame& frame, Roi& roi) {
 }
 
 bool PoseEstimator::Landmarks(const Frame& frame, const Roi& roi,
-                              PoseLandmarks& pose, Roi& next) {
+                              PoseLandmarks& pose, Roi& next, PoseMask& mask) {
   input_.resize(kLandmarkSize * kLandmarkSize * 3);
   float* out = input_.data();
   for (int v = 0; v < kLandmarkSize; ++v) {
@@ -298,18 +324,18 @@ bool PoseEstimator::Landmarks(const Frame& frame, const Roi& roi,
   }
   // The mask, as logits over the square.
   constexpr size_t kMaskPixels = size_t(PoseMask::kSize) * PoseMask::kSize;
-  mask_.valid_ = segmentation.size() >= kMaskPixels;
-  if (mask_.valid_) {
-    mask_.values_.resize(kMaskPixels);
+  mask.valid_ = segmentation.size() >= kMaskPixels;
+  if (mask.valid_) {
+    mask.values_.resize(kMaskPixels);
     for (size_t i = 0; i < kMaskPixels; ++i) {
-      mask_.values_[i] = uint8_t(
+      mask.values_[i] = uint8_t(
           Sigmoid(std::clamp(segmentation[i], -20.0f, 20.0f)) * 255.0f + 0.5f);
     }
-    mask_.cx_ = roi.cx;
-    mask_.cy_ = roi.cy;
-    mask_.cos_ = std::cos(roi.rotation);
-    mask_.sin_ = std::sin(roi.rotation);
-    mask_.scale_ = roi.size / kLandmarkSize;
+    mask.cx_ = roi.cx;
+    mask.cy_ = roi.cy;
+    mask.cos_ = std::cos(roi.rotation);
+    mask.sin_ = std::sin(roi.rotation);
+    mask.scale_ = roi.size / kLandmarkSize;
   }
   // World landmarks come in the square's orientation: turned back to the
   // camera's.
@@ -328,26 +354,78 @@ bool PoseEstimator::Landmarks(const Frame& frame, const Roi& roi,
   return true;
 }
 
-bool PoseEstimator::Process(const uint8_t* rgb, int width, int height,
-                            size_t stride, PoseLandmarks& pose) {
+void PoseEstimator::Process(const uint8_t* rgb, int width, int height,
+                            size_t stride, int people,
+                            PoseLandmarks (&poses)[kMaxPeople],
+                            bool (&found)[kMaxPeople]) {
   const Frame frame = {rgb, width, height, stride};
-  mask_.valid_ = false;
-  Roi next;
-  // Following the person from the last frame.
-  if (tracking_) {
-    if (Landmarks(frame, roi_, pose, next)) {
-      roi_ = next;
-      return true;
+  people = std::clamp(people, 1, kMaxPeople);
+  for (int i = 0; i < kMaxPeople; ++i) {
+    slots_[i].mask.valid_ = false;
+    found[i] = false;
+    if (i >= people) {
+      slots_[i].tracking = false;
     }
-    tracking_ = false;
   }
-  // Else finding them.
-  if (!Detect(frame, roi_) || !Landmarks(frame, roi_, pose, next)) {
-    return false;
+  Roi next;
+  // Following the people from the last frame.
+  for (int i = 0; i < people; ++i) {
+    Slot& slot = slots_[i];
+    if (!slot.tracking) {
+      continue;
+    }
+    if (Landmarks(frame, slot.roi, poses[i], next, slot.mask)) {
+      slot.roi = next;
+      found[i] = true;
+    } else {
+      slot.tracking = false;
+    }
   }
-  roi_ = next;
-  tracking_ = true;
-  return true;
+  // Two slots that came to follow the same person: the later lets go.
+  if (found[0] && found[1]) {
+    const Roi& a = slots_[0].roi;
+    const Roi& b = slots_[1].roi;
+    if (std::hypot(a.cx - b.cx, a.cy - b.cy) <
+        kSameBody * std::min(a.size, b.size)) {
+      slots_[1].tracking = false;
+      slots_[1].mask.valid_ = false;
+      found[1] = false;
+    }
+  }
+  // Else finding them. The first is looked for every frame; a second only
+  // every so often, as the detector costs time.
+  ++frames_since_search_;
+  bool searched_again = false;
+  for (int i = 0; i < people; ++i) {
+    if (found[i]) {
+      continue;
+    }
+    if (i > 0) {
+      if (frames_since_search_ < kSearchEveryFrames) {
+        continue;
+      }
+      searched_again = true;
+    }
+    Taken taken[kMaxPeople];
+    int taken_count = 0;
+    for (int j = 0; j < people; ++j) {
+      if (found[j]) {
+        taken[taken_count++] = {slots_[j].roi.cx, slots_[j].roi.cy,
+                                kTakenRadius * slots_[j].roi.size};
+      }
+    }
+    Roi roi;
+    if (!Detect(frame, roi, taken, taken_count) ||
+        !Landmarks(frame, roi, poses[i], next, slots_[i].mask)) {
+      continue;
+    }
+    slots_[i].roi = next;
+    slots_[i].tracking = true;
+    found[i] = true;
+  }
+  if (searched_again) {
+    frames_since_search_ = 0;
+  }
 }
 
 }  // namespace nui

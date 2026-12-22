@@ -634,9 +634,15 @@ def fetch_data_repos():
                     print(f"  - attempt {attempt}/{max_attempts} failed: {e}, retrying...")
                     time.sleep(2 * attempt)
                 else:
-                    print_error(f"compatibility_data.json download failed after "
-                                f"{max_attempts} attempts: {e}")
-                    sys.exit(1)
+                    # The xenia-canary release no longer carries this file.
+                    # It only adds each title's canary compatibility entry to
+                    # the app's list, so build without it (the vendored
+                    # master.json is still baked in).
+                    print_warning(f"compatibility_data.json download failed "
+                                  f"after {max_attempts} attempts: {e}; "
+                                  f"going on without it")
+                    with open(compat_path, "w") as compat_file:
+                        compat_file.write("[]")
 
 
 def get_cc(cc=None):

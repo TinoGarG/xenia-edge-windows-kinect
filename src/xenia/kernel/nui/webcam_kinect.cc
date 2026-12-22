@@ -89,6 +89,12 @@ DEFINE_int32(kinect_webcam_players, 2,
              "second takes more of the processor's time, so the webcam's "
              "picture is handled less often; 1 follows only the best seen.",
              "Kernel");
+DEFINE_bool(kinect_webcam_hold_occluded, true,
+            "When a hand, forearm, knee or foot is hidden behind the body or "
+            "another limb in the webcam's picture, keep its last well-seen "
+            "direction for a moment instead of the pose's guess, which jumps "
+            "about and can make titles see movements that weren't made.",
+            "Kernel");
 DEFINE_bool(kinect_webcam_outline, true,
             "Give the body Kinect titles see the webcam player's outline, as "
             "the webcam's picture shows it, rather than only the simple shapes "
@@ -163,6 +169,10 @@ constexpr float kMinVisibility = 0.5f;
 // estimate of the hidden one holds up. Otherwise the leg stands straight. The
 // bones blend between the two over kLegBlendSeconds.
 constexpr float kLegShownVisibility = 0.5f;
+// An arm bone hidden in the picture keeps its last well-seen direction for
+// kHoldSeconds, then eases to hanging at the side over kHoldEaseSeconds.
+constexpr double kHoldSeconds = 0.5;
+constexpr float kHoldEaseSeconds = 0.4f;
 constexpr float kLegHiddenVisibility = 0.15f;
 constexpr double kLegHoldSeconds = 0.3;
 constexpr float kLegBlendSeconds = 0.25f;
@@ -678,6 +688,9 @@ class KinectCameraWebcam : public KinectCamera {
 
   // Whether a leg's bone follows the picture (see kLegShownVisibility).
   struct LegBone {
+    // The direction last seen well, kept while the bone is behind something.
+    Vec3 held;
+    bool have_held = false;
     bool following = false;
     double hidden_since = -1.0;
     // 0 standing straight to 1 following.
@@ -695,12 +708,22 @@ class KinectCameraWebcam : public KinectCamera {
       } else if (now - hidden_since > kLegHoldSeconds) {
         following = false;
       }
+      if (!following) {
+        have_held = false;
+      }
       const float dt =
           float(std::clamp(now - time, 0.0, 0.1)) / kLegBlendSeconds;
       time = now;
       weight =
           following ? std::min(weight + dt, 1.0f) : std::max(weight - dt, 0.0f);
     }
+  };
+
+  // An arm bone's last well-seen direction (kHoldSeconds).
+  struct HeldBone {
+    Vec3 direction;
+    double good_time = 0.0;
+    bool have = false;
   };
 
   // What is kept of one person from picture to picture. The members below
@@ -712,6 +735,7 @@ class KinectCameraWebcam : public KinectCamera {
     std::vector<OneEuroFilter> position_filters =
         std::vector<OneEuroFilter>(3, OneEuroFilter(0.4f, 4.0f));
     std::array<LegBone, 6> leg_bones;
+    std::array<HeldBone, 4> held_arm_bones;
     OneEuroFilter outline_scale_filter = OneEuroFilter(1.0f, 0.5f);
     std::vector<OneEuroFilter> image_filters =
         std::vector<OneEuroFilter>(L::kCount * 2, OneEuroFilter(1.5f, 0.025f));
@@ -740,6 +764,7 @@ class KinectCameraWebcam : public KinectCamera {
     std::swap(landmark_filters_, s.landmark_filters);
     std::swap(position_filters_, s.position_filters);
     std::swap(leg_bones_, s.leg_bones);
+    std::swap(held_arm_bones_, s.held_arm_bones);
     std::swap(outline_scale_filter_, s.outline_scale_filter);
     std::swap(image_filters_, s.image_filters);
     std::swap(mediapipe_scale_, s.mediapipe_scale);
@@ -940,6 +965,9 @@ class KinectCameraWebcam : public KinectCamera {
     }
     for (LegBone& bone : leg_bones_) {
       bone = LegBone();
+    }
+    for (HeldBone& bone : held_arm_bones_) {
+      bone = HeldBone();
     }
     outline_scale_filter_.Reset();
     for (OneEuroFilter& filter : image_filters_) {
@@ -1239,10 +1267,54 @@ class KinectCameraWebcam : public KinectCamera {
       body[shoulder] = body[J::kShoulderCenter] +
                        shoulder_side * (sign * kShoulderHalfWidth * s) -
                        up * (0.03f * s);
+      // An arm bone seen well is as found. One behind the body or the other
+      // arm, where the pose only guesses, keeps its last well-seen direction
+      // for a moment, then eases to hanging.
+      const float arm_sign = sign;
+      HeldBone* held = &held_arm_bones_[arm_sign > 0.0f ? 0 : 2];
+      auto arm_bone = [&](HeldBone& state, int mp_from, int mp_to,
+                          float length) {
+        const Vec3 found = direction(world(mp_from), world(mp_to));
+        const bool in_frame =
+            pose.image[mp_to][0] >= 0.0f && pose.image[mp_to][0] < width &&
+            pose.image[mp_to][1] >= 0.0f && pose.image[mp_to][1] < height;
+        const bool hidden =
+            in_frame && (pose.visibility[mp_to] < kMinVisibility ||
+                         pose.presence[mp_to] < 0.5f);
+        if (!cvars::kinect_webcam_hold_occluded || !hidden) {
+          if (!hidden) {
+            state.direction = found;
+            state.good_time = time;
+            state.have = true;
+          }
+          return found * (length * s);
+        }
+        if (!state.have) {
+          return found * (length * s);
+        }
+        const double age = time - state.good_time;
+        if (age <= kHoldSeconds) {
+          return state.direction * (length * s);
+        }
+        const float ease = std::clamp(
+            float(age - kHoldSeconds) / kHoldEaseSeconds, 0.0f, 1.0f);
+        const Vec3 hanging = Vec3(arm_sign * 0.15f, -1.0f, 0.0f).Normalized();
+        // Turned along the arc between them, as a straight mix of an arm held
+        // up and one hanging would pass through nothing.
+        const float angle =
+            std::acos(std::clamp(state.direction.Dot(hanging), -1.0f, 1.0f));
+        Vec3 eased = hanging;
+        if (angle > 1e-3f && std::sin(angle) > 1e-3f) {
+          eased = (state.direction * std::sin((1.0f - ease) * angle) +
+                   hanging * std::sin(ease * angle)) *
+                  (1.0f / std::sin(angle));
+        }
+        return eased * (length * s);
+      };
       body[elbow] = body[shoulder] +
-                    bone(world(mp_shoulder), world(mp_elbow), kUpperArmLength);
+                    arm_bone(held[0], mp_shoulder, mp_elbow, kUpperArmLength);
       body[wrist] =
-          body[elbow] + bone(world(mp_elbow), world(mp_wrist), kForearmLength);
+          body[elbow] + arm_bone(held[1], mp_elbow, mp_wrist, kForearmLength);
       body[hand] = body[wrist] +
                    bone(world(mp_wrist), mid(mp_pinky, mp_index), kHandLength);
       shown[size_t(shoulder)] = visible(mp_shoulder);
@@ -1310,7 +1382,17 @@ class KinectCameraWebcam : public KinectCamera {
           const Vec3 from =
               b ? world(landmarks[b])
                 : hips + body[joints[0]] * (1.0f / mediapipe_scale);
-          const Vec3 followed = direction(from, world(end));
+          Vec3 followed = direction(from, world(end));
+          if (cvars::kinect_webcam_hold_occluded) {
+            // In the picture but behind something, as a foot behind the
+            // other: the direction last seen well, not the pose's guess.
+            if (joint_shown(end)) {
+              leg_bone.held = followed;
+              leg_bone.have_held = true;
+            } else if (in_picture(end) && leg_bone.have_held) {
+              followed = leg_bone.held;
+            }
+          }
           d = (standing[b] * (1.0f - w) + followed * w).Normalized();
         }
         body[joints[b + 1]] = body[joints[b]] + d * (lengths[b] * s);
@@ -1706,6 +1788,8 @@ class KinectCameraWebcam : public KinectCamera {
       std::vector<OneEuroFilter>(3, OneEuroFilter(0.4f, 4.0f));
   // Left then right: thigh, shin and foot.
   std::array<LegBone, 6> leg_bones_;
+  // Left then right: the upper arm and the forearm.
+  std::array<HeldBone, 4> held_arm_bones_;
   // The outline's scale, picture pixels per view pixel.
   OneEuroFilter outline_scale_filter_ = OneEuroFilter(1.0f, 0.5f);
   // The landmarks in the picture, for the outline: pixels, so a beta for
